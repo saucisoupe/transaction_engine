@@ -1,57 +1,58 @@
 # Business approach
 
-Each decision below states what the engine does. Fill in **Why** and, where useful, **Alternative** (what else was possible and what it would cost).
+Each decision below states what the engine does, and why.
 
 ## 1. Guiding principles
 
 - A rejected transaction changes nothing.
-  - Why: it's easier to reject incorrect behavior directly without doing any modifications in our state, we can log the invalid operation somewhere tho.
+  - Why: it's easier to reject incorrect behavior directly, without modifying any state. The invalid operation is still logged.
 - When the statement is ambiguous, reject with an explicit error rather than guess.
-  - Why: it's safer to ignore anything ambiguous, corruping the state costs a lot.
+  - Why: it's safer to refuse anything ambiguous; corrupting the state costs a lot. One exception: extra columns in the input are ignored, since they don't change the meaning of a row.
 
 ## 2. Deposits and withdrawals
 
-- Amounts must be strictly positive.
-  - Why: A negative deposit would be a withdrawal, it's simpler to separate these operations from business PoV.
+- Amounts must be strictly positive, with at most 4 decimal places.
+  - Why: a negative deposit would be a withdrawal, and it's simpler to keep these operations separate from a business point of view. More than 4 decimals would need rounding, so such amounts are rejected rather than silently truncated.
 - A transaction ID can be used only once, across all clients.
-  - Why: the id uniquely designs a transaction, that's the only identifier it has, operations can be done on it.
+  - Why: the ID uniquely identifies a transaction. It's the only identifier it has, and later operations (disputes) refer to it.
 - A rejected transaction does not consume its ID.
-  - Why: we assume that ids don't respect chronology, there is no issue with an operation using it later, it would be a waste of space to insert it in state as "invalid".
+  - Why: we assume IDs don't follow chronological order, so there is no issue with a later operation using it, and storing it as "invalid" would waste space.
 
 ## 3. Disputes
 
 - Only deposits can be disputed.
-  - Why: the specifications are not clear about deposits being disputed, the feature is not available.
+  - Why: the specification is not clear about disputing withdrawals, so the feature is not available.
 - The dispute must name the client that owns the transaction.
-  - Why: if it's inconsistent, then we have to chose which one is correct, that's arbitrary, in doubt, reject.
+  - Why: if it's inconsistent, we would have to choose which one is correct, which is arbitrary. In doubt, reject.
 - A transaction can be disputed only once; `Resolved` and `ChargedBack` are final.
-  - Why: it makes no sense to dispute something multiple time.
+  - Why: it makes no sense to dispute the same transaction several times.
 
 ## 4. Locked accounts
 
 - A chargeback locks the account.
+  - Why: a chargeback means a deposit was fraudulent or reversed, so the account can no longer be trusted until someone reviews it.
 - A locked account rejects every transaction, including deposits and the resolve or chargeback of other open disputes.
-  - Why: conservative approach, spec is not clear about it yet.
-  
+  - Why: conservative approach, the specification is not clear about it.
+
 ## 5. Clients
 
 - A client exists only after a successful deposit; clients seen only on rejected rows are not in the output.
-  - Why: we assume that this operation is a mistake and don't bother modifying state.
-
+  - Why: we assume such an operation is a mistake, and don't modify the state for it.
 
 ## 6. Invalid input
 
 - An invalid row is reported on stderr and skipped; processing continues.
-  - Why: one bad operation can trigger a cascade of failures after (invalid deposit causing impossibility to withdraw after per example) we want to be able to investigate what happened so errors need to be somewhere, here it's stderr but normally it should be in logs/traces
+  - Why: one bad operation can trigger a cascade of failures later (for example, an invalid deposit making a later withdrawal impossible), so we need to be able to investigate what happened. Errors have to go somewhere: here it's stderr, but normally it would be logs or traces.
 - A missing amount on a deposit or withdrawal is an error, and so is an amount on a dispute, resolve or chargeback.
-  - Why: we assume something wrong happened if the frame is illformed, conservative approach -> we reject.
+  - Why: if a row is ill-formed, we assume something went wrong. Conservative approach: we reject.
+- If the header can't be read or lacks a required column, the whole file is refused.
+  - Why: no row can be interpreted without the header, so reporting the same error on every row would be useless.
 - A storage failure stops the program (exit code 1).
-  - Why: we are working with in-memory store, it cannot fail.
-  
-## 8. Known limits and open questions
+  - Why: a failed store may have written only part of a transaction, so its state can no longer be trusted. The in-memory stores can't fail, so this only matters with a real backend.
 
-- What do we do with frozen accounts ? What should we allow on them ? how are they unfrozen ?
+## 7. Known limits and open questions
 
-- Should withdrawals be disputed ?
-
-- Should we be able to dispute multiple time? here we can't
+- What do we do with locked accounts? What should be allowed on them, and how are they unlocked?
+- Should withdrawals be disputable?
+- Should a transaction be disputable several times? Here it can't be.
+- Disputing a deposit whose money was already withdrawn can make `available` negative. Should that dispute be refused, or allowed as debt?

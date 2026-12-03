@@ -220,11 +220,11 @@ Every transaction on a locked account is rejected.
 
 ```
 client,available,held,total,locked
-1,1.5000,0.0000,1.5000,false
 2,2.0000,0.0000,2.0000,false
+1,1.5000,0.0000,1.5000,false
 ```
 
-- One row per client, in the client store's iteration order.
+- One row per client, in the client store's iteration order: the same on every run, but not sorted by client ID.
 - `write_clients` takes the store's fallible iterator. If reading an account fails, writing stops with `WriteError::Store`. A CSV write failure is `WriteError::Csv`. An account whose total overflows (which the engine never produces) stops writing with `WriteError::TotalOverflow`.
 - The 4 decimals are padded by hand rather than with `format!("{:.4}")`, which panics on very large values in `rust_decimal`.
 - Amounts have exactly 4 decimal places. `Amount` guarantees the input has at most 4, so formatting never changes a value.
