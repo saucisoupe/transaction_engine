@@ -27,7 +27,17 @@ fn main() -> ExitCode {
         InMemoryTransactionStore::default(),
     );
 
-    for record in read_transactions(file) {
+    // An unreadable input or a header without the required columns is
+    // refused as a whole, before any transaction is processed.
+    let transactions = match read_transactions(file) {
+        Ok(transactions) => transactions,
+        Err(err) => {
+            eprintln!("error: invalid input {path}: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    for record in transactions {
         match record {
             Ok(transaction) => {
                 match engine.process(transaction) {

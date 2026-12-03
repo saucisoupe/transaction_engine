@@ -32,12 +32,30 @@ enum CsvType {
     Chargeback,
 }
 
+impl CsvType {
+    fn name(self) -> &'static str {
+        match self {
+            CsvType::Deposit => "deposit",
+            CsvType::Withdrawal => "withdrawal",
+            CsvType::Dispute => "dispute",
+            CsvType::Resolve => "resolve",
+            CsvType::Chargeback => "chargeback",
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum ParseError {
     /// The row is not valid CSV or a field has the wrong type.
     Csv(csv::Error),
     /// A deposit or withdrawal without an amount.
     MissingAmount { tx: TransactionId },
+    /// A dispute, resolve or chargeback with an amount. These rows refer to
+    /// an existing deposit, so an amount means the row is malformed.
+    UnexpectedAmount {
+        tx: TransactionId,
+        kind: &'static str,
+    },
 }
 
 impl fmt::Display for ParseError {
@@ -45,6 +63,9 @@ impl fmt::Display for ParseError {
         match self {
             ParseError::Csv(err) => write!(f, "{err}"),
             ParseError::MissingAmount { tx } => write!(f, "tx {tx}: missing amount"),
+            ParseError::UnexpectedAmount { tx, kind } => {
+                write!(f, "tx {tx}: unexpected amount on a {kind}")
+            }
         }
     }
 }
@@ -69,42 +90,113 @@ impl TryFrom<CsvRecord> for Transaction {
         } = record;
         let client = ClientId::new(client);
         let tx = TransactionId::new(tx);
-        let amount = || amount.ok_or(ParseError::MissingAmount { tx });
+        let required = || amount.ok_or(ParseError::MissingAmount { tx });
+        let none = || match amount {
+            Some(_) => Err(ParseError::UnexpectedAmount {
+                tx,
+                kind: kind.name(),
+            }),
+            None => Ok(()),
+        };
 
-        // An amount on dispute/resolve/chargeback is currently ignored.
         Ok(match kind {
             CsvType::Deposit => Transaction::Deposit {
                 client,
                 tx,
-                amount: amount()?,
+                amount: required()?,
             },
             CsvType::Withdrawal => Transaction::Withdrawal {
                 client,
                 tx,
-                amount: amount()?,
+                amount: required()?,
             },
-            CsvType::Dispute => Transaction::Dispute { client, tx },
-            CsvType::Resolve => Transaction::Resolve { client, tx },
-            CsvType::Chargeback => Transaction::Chargeback { client, tx },
+            CsvType::Dispute => {
+                none()?;
+                Transaction::Dispute { client, tx }
+            }
+            CsvType::Resolve => {
+                none()?;
+                Transaction::Resolve { client, tx }
+            }
+            CsvType::Chargeback => {
+                none()?;
+                Transaction::Chargeback { client, tx }
+            }
         })
     }
 }
 
-/// Returns a lazy iterator over the transactions in `file`.
+/// The input can't be used at all: nothing is processed.
+#[derive(Debug)]
+pub enum InputError {
+    /// The header can't be read (e.g. the path is a directory, or the
+    /// content isn't text).
+    Unreadable(csv::Error),
+    /// The header lacks columns every row needs.
+    MissingColumns(Vec<&'static str>),
+}
+
+impl fmt::Display for InputError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            InputError::Unreadable(err) => write!(f, "cannot read the CSV header: {err}"),
+            InputError::MissingColumns(columns) => {
+                write!(
+                    f,
+                    "missing column(s) in the CSV header: {}",
+                    columns.join(", ")
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for InputError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            InputError::Unreadable(err) => Some(err),
+            InputError::MissingColumns(_) => None,
+        }
+    }
+}
+
+/// Columns every row needs. `amount` is not listed: a file holding only
+/// disputes, resolves and chargebacks is valid without it.
+const REQUIRED_COLUMNS: [&str; 3] = ["type", "client", "tx"];
+
+/// Checks the header of `file`, then returns a lazy iterator over its
+/// transactions.
+///
+/// The header is read up front: if it can't be read or lacks a required
+/// column, the whole input is refused with an `InputError`, instead of
+/// reporting the same error on every row.
 ///
 /// Reads are buffered: `csv::Reader` keeps its own internal buffer, so the
 /// file is pulled in chunks as the iterator advances (no extra `BufReader`
 /// needed). Each item is a `Result`, so a malformed row yields an error
 /// without ending the stream.
-pub fn read_transactions(file: File) -> impl Iterator<Item = Result<Transaction, ParseError>> {
-    csv::ReaderBuilder::new()
+pub fn read_transactions(
+    file: File,
+) -> Result<impl Iterator<Item = Result<Transaction, ParseError>>, InputError> {
+    let mut reader = csv::ReaderBuilder::new()
         // The input has spaces after commas: "deposit, 1, 1, 1.0".
         .trim(csv::Trim::All)
         // Allow rows with fewer columns (e.g. no trailing amount).
         .flexible(true)
-        .from_reader(file)
+        .from_reader(file);
+
+    let headers = reader.headers().map_err(InputError::Unreadable)?;
+    let missing: Vec<&'static str> = REQUIRED_COLUMNS
+        .into_iter()
+        .filter(|column| !headers.iter().any(|header| header == *column))
+        .collect();
+    if !missing.is_empty() {
+        return Err(InputError::MissingColumns(missing));
+    }
+
+    Ok(reader
         .into_deserialize::<CsvRecord>()
-        .map(|record| Transaction::try_from(record?))
+        .map(|record| Transaction::try_from(record?)))
 }
 
 #[cfg(test)]
@@ -131,7 +223,9 @@ mod tests {
         }
 
         fn read(&self) -> Vec<Result<Transaction, ParseError>> {
-            read_transactions(File::open(&self.0).unwrap()).collect()
+            read_transactions(File::open(&self.0).unwrap())
+                .unwrap()
+                .collect()
         }
     }
 
@@ -200,6 +294,31 @@ mod tests {
         for row in csv.read() {
             assert!(matches!(row, Err(ParseError::MissingAmount { .. })));
         }
+    }
+
+    #[test]
+    fn dispute_resolve_or_chargeback_with_amount_is_an_error() {
+        // Even 0 counts as an amount. Empty amounts are accepted, see
+        // `parses_every_type_with_whitespace`.
+        let csv = TempCsv::new(
+            "unexpected",
+            "type, client, tx, amount\n\
+             dispute, 1, 1, 5.0\n\
+             resolve, 1, 1, 0\n\
+             chargeback, 1, 1, 1.0\n",
+        );
+        let kinds: Vec<_> = csv
+            .read()
+            .into_iter()
+            .map(|row| match row {
+                Err(ParseError::UnexpectedAmount { tx, kind }) => {
+                    assert_eq!(tx, TransactionId::new(1));
+                    kind
+                }
+                other => panic!("expected UnexpectedAmount, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(kinds, ["dispute", "resolve", "chargeback"]);
     }
 
     #[test]

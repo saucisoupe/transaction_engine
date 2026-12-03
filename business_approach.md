@@ -22,12 +22,10 @@ Each decision below states what the engine does. Fill in **Why** and, where usef
 
 - Only deposits can be disputed.
   - Why: the specifications are not clear about deposits being disputed, the feature is not available.
-  - Alternative (disputing withdrawals):
 - The dispute must name the client that owns the transaction.
   - Why: if it's inconsistent, then we have to chose which one is correct, that's arbitrary, in doubt, reject.
 - A transaction can be disputed only once; `Resolved` and `ChargedBack` are final.
   - Why: it makes no sense to dispute something multiple time.
-  - Alternative (re-dispute after a resolve):
 
 ## 4. Locked accounts
 
@@ -45,11 +43,11 @@ Each decision below states what the engine does. Fill in **Why** and, where usef
 
 - An invalid row is reported on stderr and skipped; processing continues.
   - Why: one bad operation can trigger a cascade of failures after (invalid deposit causing impossibility to withdraw after per example) we want to be able to investigate what happened so errors need to be somewhere, here it's stderr but normally it should be in logs/traces
-- A missing amount on a deposit or withdrawal is an error; an extra amount on a dispute, resolve or chargeback is ignored.
+- A missing amount on a deposit or withdrawal is an error, and so is an amount on a dispute, resolve or chargeback.
   - Why: we assume something wrong happened if the frame is illformed, conservative approach -> we reject.
 - A storage failure stops the program (exit code 1).
-  - Why: we are working with in-memory store, it means that there is likely an issue with heap allocation, we can't continue to work in these conditions and there is no recovery.
-
+  - Why: we are working with in-memory store, it cannot fail.
+  
 ## 8. Known limits and open questions
 
 - What do we do with frozen accounts ? What should we allow on them ? how are they unfrozen ?

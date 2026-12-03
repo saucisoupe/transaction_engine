@@ -17,21 +17,47 @@ use txn_engine::{ClientId, EngineError, Transaction, TransactionId};
 const CLIENTS: u16 = 3;
 const TX_IDS: u32 = 12;
 
+/// The client that "owns" a transaction ID in generated sequences.
+fn owner(tx: u32) -> u16 {
+    (tx % u32::from(CLIENTS)) as u16 + 1
+}
+
+/// Fully independent draws almost never line up a dispute with an existing
+/// deposit of the right client, so the generator is steered: most rows name
+/// the ID's owner, and deposits are the most frequent type. Wrong clients,
+/// unknown IDs and invalid amounts still occur, so rejections stay covered.
 fn transaction() -> impl Strategy<Value = Transaction> {
-    let client = (1..=CLIENTS).prop_map(ClientId::new);
-    let tx = (1..=TX_IDS).prop_map(TransactionId::new);
+    let tx = 1..=TX_IDS;
+    // 9 times out of 10 the row names the owner of the ID, else any client.
+    let other_client = prop_oneof![
+        9 => Just(None),
+        1 => (1..=CLIENTS).prop_map(Some),
+    ];
     // Mostly positive amounts with 4 decimals, plus zero and negatives.
     let amount = prop_oneof![
         8 => (1i64..=100_000).prop_map(|n| Decimal::new(n, 4)),
         1 => Just(Decimal::ZERO),
         1 => (-100_000i64..0).prop_map(|n| Decimal::new(n, 4)),
     ];
-    (0u8..5, client, tx, amount).prop_map(|(kind, client, tx, amount)| match kind {
-        0 => Transaction::Deposit { client, tx, amount },
-        1 => Transaction::Withdrawal { client, tx, amount },
-        2 => Transaction::Dispute { client, tx },
-        3 => Transaction::Resolve { client, tx },
-        _ => Transaction::Chargeback { client, tx },
+    // Chargebacks are the rarest: each one locks an account for the rest of
+    // the sequence.
+    let kind = prop_oneof![
+        4 => Just(0u8),
+        2 => Just(1u8),
+        3 => Just(2u8),
+        2 => Just(3u8),
+        1 => Just(4u8),
+    ];
+    (kind, tx, other_client, amount).prop_map(|(kind, tx, other_client, amount)| {
+        let client = ClientId::new(other_client.unwrap_or_else(|| owner(tx)));
+        let tx = TransactionId::new(tx);
+        match kind {
+            0 => Transaction::Deposit { client, tx, amount },
+            1 => Transaction::Withdrawal { client, tx, amount },
+            2 => Transaction::Dispute { client, tx },
+            3 => Transaction::Resolve { client, tx },
+            _ => Transaction::Chargeback { client, tx },
+        }
     })
 }
 

@@ -7,7 +7,7 @@ data could be streamed from a socket instead of hard disk per example, csv is do
 
 this approach is adapted for local processing but the engine could be moved into easily into a stateless component that could process the transactions in different contexts, separating data, computation and side effects makes it easier to reason in more complicated cases.
 
-monothread, we could mmap the entire file and have multiple threads working on different areas, but it's not worth it, 
+the approach is monothread, we could mmap the entire file and have multiple threads working on different areas, but the ordering is important for the same client, the parallel treatment that we could have would be sharded by client, it's not worth the overhead I think.
 
 # Libraries choice
 - csv and serde are the default rust ecosystem choices to process csv, we don't need a custom approach for this type of data.

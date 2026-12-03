@@ -1,4 +1,4 @@
-# Transaction Engine — Specification
+# Transaction Engine — Implementation
 
 A transaction engine in Rust. It reads a CSV file of transactions, applies them to client accounts, and writes the final state of the accounts as CSV.
 
@@ -11,7 +11,7 @@ cargo run -- transactions.csv > accounts.csv
 - The input file path is the first argument.
 - Accounts are written as CSV to **stdout**.
 - Errors (invalid rows, rejected transactions) are written to **stderr**, which keeps the CSV output clean.
-- Exit code `1` if the argument is missing, the file can't be opened, a store operation fails, or writing the output fails. Otherwise `0`, including when some rows were skipped.
+- Exit code `1` if the argument is missing, the file can't be opened, the input is refused (unreadable, or its header lacks a required column), a store operation fails, or writing the output fails. Otherwise `0`, including when some rows were skipped.
 
 ## Architecture
 
@@ -27,7 +27,7 @@ crates/
   txn-memstore/         # deps: txn-engine, rustc-hash
     src/lib.rs          # InMemoryClientStore, InMemoryTransactionStore
   txn-csv/              # deps: txn-engine, csv, serde, rust_decimal
-    src/reader.rs       # read_transactions, ParseError
+    src/reader.rs       # read_transactions, InputError, ParseError
     src/writer.rs       # write_clients, WriteError
 src/main.rs             # binary: wires reader -> engine -> writer
 ```
@@ -59,7 +59,7 @@ dispute, 1, 1,
 | `type` | text | `deposit`, `withdrawal`, `dispute`, `resolve`, `chargeback` (lowercase) |
 | `client` | `u16` | Client ID |
 | `tx` | `u32` | Transaction ID |
-| `amount` | decimal, at most 4 decimal places | Required for `deposit` and `withdrawal` |
+| `amount` | decimal, at most 4 decimal places | Required for `deposit` and `withdrawal`, must be empty for the other types |
 
 ### Parsing rules
 
@@ -68,7 +68,8 @@ dispute, 1, 1,
 - **Variable column count**: an empty or missing `amount` column is accepted.
 - **Exact amounts**: `amount` is parsed from the text straight into a `Decimal`, never through a float.
 - **Missing amount**: a `deposit` or `withdrawal` without an amount is an error (`tx N: missing amount`).
-- **Extra amount**: an amount on a `dispute`, `resolve` or `chargeback` is ignored.
+- **Unexpected amount**: a `dispute`, `resolve` or `chargeback` with an amount (even `0`) is an invalid row (`tx N: unexpected amount on a dispute`). An empty amount column is fine.
+- **Header checked first**: the header is read before any row. If it can't be read (the path is a directory, the content isn't text) or lacks `type`, `client` or `tx`, the whole input is refused with an `InputError`: one message on stderr, no output, exit code `1`. Column names are matched exactly (lowercase), in any order, and extra columns are allowed. `amount` is not required in the header, because a file holding only disputes, resolves and chargebacks is valid without it. An empty file, a file without a header row and a file using another delimiter are all refused this way.
 - **Invalid row** (unknown type, invalid or out-of-range number, missing column): the row is reported on stderr and skipped, and reading continues.
 
 The shape of a CSV row (`CsvRecord`) is private to the parser, so the engine depends on neither serde nor the CSV format.
@@ -222,9 +223,9 @@ The engine is tested in three layers. All of them live in `txn-engine` and use s
 - every state is reachable from `Processed`
 - no path disputes a transaction twice, and there is no cycle
 
-**2. Scenarios** (`crates/txn-engine/tests/scenarios.rs`). One test per engine rule: each transaction type's normal effect, every rejection reason (amount, funds, duplicate ID, unknown transaction, wrong client, withdrawal dispute, invalid transition, locked account), and storage failures from either store.
+**2. Scenarios** (`crates/txn-engine/tests/scenarios.rs`). One test per engine rule: each transaction type's normal effect, every rejection reason (amount, funds, duplicate ID, overflow of `available` or of the total, unknown transaction, wrong client, withdrawal dispute, invalid transition, locked account), and storage failures from either store.
 
-**3. Invariants** (`crates/txn-engine/tests/invariants.rs`, with `proptest`). 1000 random sequences of up to 60 transactions, over 3 clients and 12 transaction IDs so they collide and go through disputes. After **every** step:
+**3. Invariants** (`crates/txn-engine/tests/invariants.rs`, with `proptest`). 1000 random sequences of up to 59 transactions, over 3 clients and 12 transaction IDs so they collide and go through disputes. The generator is steered so sequences reach the deep states: 9 rows out of 10 name the client that owns the transaction ID, and deposits are the most frequent type while chargebacks are the rarest. Wrong clients, unknown IDs and invalid amounts still occur, so every rejection stays covered. After **every** step:
 - a rejected transaction left both stores unchanged
 - a successful step changed exactly one stored transaction: a new one inserted as `Processed`, or an existing one moved by exactly the transition `next` allows
 - stored transactions are never removed, and their kind, client and amount never change
@@ -233,13 +234,13 @@ The engine is tested in three layers. All of them live in `txn-engine` and use s
 - an account is locked if and only if one of its deposits was charged back
 - withdrawals never leave `Processed`, and stored amounts are always positive
 
-Layers 1 and 3 complement each other: layer 3 uses `next` as its reference, so it checks the engine **follows** the state machine, and layer 1 checks the state machine **is** the one in this spec. I checked that the tests catch planted bugs. A resolve that doesn't release funds, a chargeback that doesn't lock, and a resolve that returns to `Processed` were each caught.
+Layers 1 and 3 complement each other: layer 3 uses `next` as its reference, so it checks the engine **follows** the state machine, and layer 1 checks the state machine **is** the one described in this document. I checked that the tests catch planted bugs. A resolve that doesn't release funds, a chargeback that doesn't lock, and a resolve that returns to `Processed` were each caught.
 
 ### Stores and CSV
 
 `txn-memstore` and `txn-csv` have no special logic, so they have basic unit tests only:
 - **`txn-memstore`**: get, save and replace, listing every account, insert and duplicate insert (the original is kept), and `set_state` (only the state changes, `false` for an unknown ID).
-- **`txn-csv` reader**: every transaction type with whitespace, exact amounts (no float round-trip), a missing amount on a deposit or withdrawal, and an invalid row that doesn't stop reading. `read_transactions` takes a `File`, so these tests write their input to temporary files.
+- **`txn-csv` reader**: every transaction type with whitespace, exact amounts (no float round-trip), a missing amount on a deposit or withdrawal, an amount on a dispute, resolve or chargeback, and an invalid row that doesn't stop reading. `read_transactions` takes a `File`, so these tests write their input to temporary files.
 - **`txn-csv` writer**: header and rows with 4 decimals and the computed total, the header alone when there are no clients, and a store error that stops writing. The writer takes any `Write`, so these tests write to a `Vec<u8>`.
 
 ## Performance
@@ -253,8 +254,7 @@ Edge cases still to discuss:
 - **Atomicity with a real backend**: a deposit or withdrawal writes to both stores (`insert` then `save`), and a dispute action calls `set_state` then `save`. If the second write fails, the first one stays, and the stores disagree. The in-memory stores can't fail, so this only matters for a fallible backend, which would need a transaction or unit of work spanning both writes.
 
 - **Negative `available`**: disputing a deposit whose money has already been withdrawn can make `available` negative.
-- **Amount on a dispute, resolve or chargeback**: silently ignored.
 - **More than 4 decimal places** in the input: accepted, and truncated in the output.
 - **Case**: `DEPOSIT` is rejected.
 - **Extra columns**: silently ignored.
-- **Missing or different header**, **unclosed quotes**, **I/O error partway through reading**: not checked.
+- **Unclosed quotes**, **I/O error partway through reading**: not checked.

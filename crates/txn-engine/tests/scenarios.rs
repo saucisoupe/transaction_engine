@@ -180,7 +180,7 @@ fn chargeback_removes_held_funds_and_locks_the_account() {
 
 #[test]
 fn dispute_after_withdrawal_can_make_available_negative() {
-    // Current behavior (open question in SPEC.md): allowed.
+    // Current behavior (open question in IMPLEMENTATION.md): allowed.
     let mut engine = engine();
     engine.process(deposit(1, 1, "10.0")).unwrap();
     engine.process(withdrawal(1, 2, "10.0")).unwrap();
