@@ -7,7 +7,7 @@ use std::fs::File;
 use rust_decimal::Decimal;
 use serde::Deserialize;
 
-use txn_engine::{ClientId, Transaction, TransactionId};
+use txn_engine::{Amount, AmountError, ClientId, Transaction, TransactionId};
 
 /// Raw CSV row, exactly as it appears in the file.
 #[derive(Debug, Deserialize)]
@@ -50,6 +50,12 @@ pub enum ParseError {
     Csv(csv::Error),
     /// A deposit or withdrawal without an amount.
     MissingAmount { tx: TransactionId },
+    /// A deposit or withdrawal amount that isn't strictly positive or has
+    /// more than 4 decimal places.
+    InvalidAmount {
+        tx: TransactionId,
+        error: AmountError,
+    },
     /// A dispute, resolve or chargeback with an amount. These rows refer to
     /// an existing deposit, so an amount means the row is malformed.
     UnexpectedAmount {
@@ -63,6 +69,7 @@ impl fmt::Display for ParseError {
         match self {
             ParseError::Csv(err) => write!(f, "{err}"),
             ParseError::MissingAmount { tx } => write!(f, "tx {tx}: missing amount"),
+            ParseError::InvalidAmount { tx, error } => write!(f, "tx {tx}: {error}"),
             ParseError::UnexpectedAmount { tx, kind } => {
                 write!(f, "tx {tx}: unexpected amount on a {kind}")
             }
@@ -90,7 +97,10 @@ impl TryFrom<CsvRecord> for Transaction {
         } = record;
         let client = ClientId::new(client);
         let tx = TransactionId::new(tx);
-        let required = || amount.ok_or(ParseError::MissingAmount { tx });
+        let required = || {
+            let amount = amount.ok_or(ParseError::MissingAmount { tx })?;
+            Amount::new(amount).map_err(|error| ParseError::InvalidAmount { tx, error })
+        };
         let none = || match amount {
             Some(_) => Err(ParseError::UnexpectedAmount {
                 tx,
@@ -258,12 +268,12 @@ mod tests {
                 Transaction::Deposit {
                     client: c1,
                     tx: t1,
-                    amount: Decimal::from_str("1.5").unwrap()
+                    amount: Amount::new(Decimal::from_str("1.5").unwrap()).unwrap()
                 },
                 Transaction::Withdrawal {
                     client: c1,
                     tx: TransactionId::new(2),
-                    amount: Decimal::from_str("0.25").unwrap()
+                    amount: Amount::new(Decimal::from_str("0.25").unwrap()).unwrap()
                 },
                 Transaction::Dispute { client: c1, tx: t1 },
                 Transaction::Resolve { client: c1, tx: t1 },
@@ -294,6 +304,33 @@ mod tests {
         for row in csv.read() {
             assert!(matches!(row, Err(ParseError::MissingAmount { .. })));
         }
+    }
+
+    #[test]
+    fn invalid_deposit_or_withdrawal_amount_is_an_error() {
+        let csv = TempCsv::new(
+            "invalid-amount",
+            "type, client, tx, amount\n\
+             deposit, 1, 1, 0\n\
+             withdrawal, 1, 2, -1.0\n\
+             deposit, 1, 3, 1.00001\n",
+        );
+        let errors: Vec<_> = csv
+            .read()
+            .into_iter()
+            .map(|row| match row {
+                Err(ParseError::InvalidAmount { error, .. }) => error,
+                other => panic!("expected InvalidAmount, got {other:?}"),
+            })
+            .collect();
+        assert!(matches!(
+            errors[..],
+            [
+                AmountError::NotPositive(_),
+                AmountError::NotPositive(_),
+                AmountError::TooManyDecimals(_)
+            ]
+        ));
     }
 
     #[test]

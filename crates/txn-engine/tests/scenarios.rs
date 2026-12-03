@@ -57,25 +57,6 @@ fn withdrawal_from_unknown_client_is_rejected_without_creating_it() {
 }
 
 #[test]
-fn non_positive_amounts_are_rejected() {
-    for amount in ["0", "0.0000", "-1.0"] {
-        let mut engine = engine();
-        let err = reject(&mut engine, deposit(1, 1, amount));
-        assert!(
-            matches!(err, Rejection::InvalidAmount { .. }),
-            "deposit {amount}: {err}"
-        );
-        let err = reject(&mut engine, withdrawal(1, 2, amount));
-        assert!(
-            matches!(err, Rejection::InvalidAmount { .. }),
-            "withdrawal {amount}: {err}"
-        );
-        assert!(engine.clients().clients.is_empty());
-        assert!(engine.transactions().transactions.is_empty());
-    }
-}
-
-#[test]
 fn duplicate_transaction_id_is_rejected() {
     let mut engine = engine();
     apply(&mut engine, deposit(1, 1, "1.0"));
@@ -98,7 +79,8 @@ fn duplicate_transaction_id_is_rejected() {
 #[test]
 fn id_of_a_rejected_transaction_can_be_reused() {
     let mut engine = engine();
-    reject(&mut engine, deposit(1, 1, "-1.0"));
+    // Rejected for insufficient funds, so ID 1 is never stored.
+    reject(&mut engine, withdrawal(1, 1, "5.0"));
     apply(&mut engine, deposit(1, 1, "1.0"));
     assert_account(&engine, 1, "1.0", "0", false);
 }

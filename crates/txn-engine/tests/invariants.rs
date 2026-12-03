@@ -12,7 +12,9 @@ use common::*;
 use proptest::prelude::*;
 use rust_decimal::Decimal;
 use txn_engine::store::{DisputeAction, StoredKind, StoredTransaction, TransactionState};
-use txn_engine::{ClientId, Outcome, StorageError, Transaction, TransactionChange, TransactionId};
+use txn_engine::{
+    Amount, ClientId, Outcome, StorageError, Transaction, TransactionChange, TransactionId,
+};
 
 const CLIENTS: u16 = 3;
 const TX_IDS: u32 = 12;
@@ -24,8 +26,9 @@ fn owner(tx: u32) -> u16 {
 
 /// Fully independent draws almost never line up a dispute with an existing
 /// deposit of the right client, so the generator is steered: most rows name
-/// the ID's owner, and deposits are the most frequent type. Wrong clients,
-/// unknown IDs and invalid amounts still occur, so rejections stay covered.
+/// the ID's owner, and deposits are the most frequent type. Wrong clients
+/// and unknown IDs still occur, so rejections stay covered. Amounts are
+/// always valid: `Amount` can't hold anything else (see its unit tests).
 fn transaction() -> impl Strategy<Value = Transaction> {
     let tx = 1..=TX_IDS;
     // 9 times out of 10 the row names the owner of the ID, else any client.
@@ -33,12 +36,8 @@ fn transaction() -> impl Strategy<Value = Transaction> {
         9 => Just(None),
         1 => (1..=CLIENTS).prop_map(Some),
     ];
-    // Mostly positive amounts with 4 decimals, plus zero and negatives.
-    let amount = prop_oneof![
-        8 => (1i64..=100_000).prop_map(|n| Decimal::new(n, 4)),
-        1 => Just(Decimal::ZERO),
-        1 => (-100_000i64..0).prop_map(|n| Decimal::new(n, 4)),
-    ];
+    // Positive amounts with 4 decimals, from 0.0001 to 10.
+    let amount = (1i64..=100_000).prop_map(|n| Amount::new(Decimal::new(n, 4)).unwrap());
     // Chargebacks are the rarest: each one locks an account for the rest of
     // the sequence.
     let kind = prop_oneof![

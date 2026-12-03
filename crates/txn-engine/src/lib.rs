@@ -8,13 +8,13 @@
 //! traits; an application with its own storage can call [`decide`] directly
 //! and write the [`Effects`] in a single database transaction.
 
+mod amount;
 mod decide;
 pub mod store;
 
 use std::fmt;
 
-use rust_decimal::Decimal;
-
+pub use amount::{Amount, AmountError};
 pub use decide::{Effects, Needs, Rejection, TransactionChange, View, decide, needs};
 use store::{ClientStore, TransactionStore};
 
@@ -53,12 +53,12 @@ pub enum Transaction {
     Deposit {
         client: ClientId,
         tx: TransactionId,
-        amount: Decimal,
+        amount: Amount,
     },
     Withdrawal {
         client: ClientId,
         tx: TransactionId,
-        amount: Decimal,
+        amount: Amount,
     },
     Dispute {
         client: ClientId,

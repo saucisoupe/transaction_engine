@@ -15,7 +15,9 @@ use rust_decimal::Decimal;
 use txn_engine::store::{
     Client, ClientStore, StoredTransaction, TransactionState, TransactionStore,
 };
-use txn_engine::{ClientId, Effects, Engine, Outcome, Rejection, Transaction, TransactionId};
+use txn_engine::{
+    Amount, ClientId, Effects, Engine, Outcome, Rejection, Transaction, TransactionId,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TestStoreError;
@@ -136,7 +138,7 @@ pub fn deposit(client: u16, tx: u32, amount: &str) -> Transaction {
     Transaction::Deposit {
         client: ClientId::new(client),
         tx: TransactionId::new(tx),
-        amount: dec(amount),
+        amount: Amount::new(dec(amount)).unwrap(),
     }
 }
 
@@ -144,7 +146,7 @@ pub fn withdrawal(client: u16, tx: u32, amount: &str) -> Transaction {
     Transaction::Withdrawal {
         client: ClientId::new(client),
         tx: TransactionId::new(tx),
-        amount: dec(amount),
+        amount: Amount::new(dec(amount)).unwrap(),
     }
 }
 

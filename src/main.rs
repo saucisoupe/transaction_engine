@@ -1,6 +1,6 @@
 use std::env;
 use std::fs::File;
-use std::io;
+use std::io::{self, BufWriter, Write};
 use std::process::ExitCode;
 
 use txn_csv::{read_transactions, write_clients};
@@ -37,23 +37,36 @@ fn main() -> ExitCode {
         }
     };
 
+    // Rust's stderr is unbuffered: every `eprintln!` is a separate system
+    // call, and a big input can produce millions of error lines. They go
+    // through a buffer instead, flushed when processing ends. A failure to
+    // write a log line is ignored: it must not stop processing.
+    let mut log = BufWriter::new(io::stderr().lock());
+
     for record in transactions {
         match record {
             Ok(transaction) => {
                 match engine.process(transaction) {
                     Ok(Outcome::Applied(_)) => {}
-                    Ok(Outcome::Rejected(reason)) => eprintln!("ignoring transaction: {reason}"),
+                    Ok(Outcome::Rejected(reason)) => {
+                        let _ = writeln!(log, "ignoring transaction: {reason}");
+                    }
                     // The store itself failed: its state is no longer
                     // trustworthy, so stop instead of skipping the row.
                     Err(err) => {
-                        eprintln!("error: {err}");
+                        let _ = writeln!(log, "error: {err}");
+                        let _ = log.flush();
                         return ExitCode::FAILURE;
                     }
                 }
             }
-            Err(err) => eprintln!("skipping invalid row: {err}"),
+            Err(err) => {
+                let _ = writeln!(log, "skipping invalid row: {err}");
+            }
         }
     }
+    let _ = log.flush();
+    drop(log);
 
     if let Err(err) = write_clients(io::stdout().lock(), engine.clients().iter()) {
         eprintln!("error: cannot write output: {err}");

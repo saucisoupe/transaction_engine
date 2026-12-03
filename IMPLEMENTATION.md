@@ -10,7 +10,7 @@ cargo run -- transactions.csv > accounts.csv
 
 - The input file path is the first argument.
 - Accounts are written as CSV to **stdout**.
-- Errors (invalid rows, rejected transactions) are written to **stderr**, which keeps the CSV output clean.
+- Errors (invalid rows, rejected transactions) are written to **stderr**, which keeps the CSV output clean. They go through a buffer, because Rust's stderr is unbuffered and a big input can produce millions of them, so they appear in batches rather than line by line. A failure to write to stderr is ignored and doesn't stop processing.
 - Exit code `1` if the argument is missing, the file can't be opened, the input is refused (unreadable, or its header lacks a required column), a store operation fails, or writing the output fails. Otherwise `0`, including when some rows were skipped.
 
 ## Architecture
@@ -22,6 +22,7 @@ Cargo.toml              # workspace + binary package
 crates/
   txn-engine/           # deps: rust_decimal
     src/lib.rs          # ids, Transaction, Engine, Outcome, StorageError
+    src/amount.rs       # Amount: a validated deposit/withdrawal amount
     src/decide.rs       # the rules as a pure function: needs, decide,
                         # View, Effects, Rejection
     src/store.rs        # storage contract: store traits, Client,
@@ -61,7 +62,7 @@ dispute, 1, 1,
 | `type` | text | `deposit`, `withdrawal`, `dispute`, `resolve`, `chargeback` (lowercase) |
 | `client` | `u16` | Client ID |
 | `tx` | `u32` | Transaction ID |
-| `amount` | decimal, at most 4 decimal places | Required for `deposit` and `withdrawal`, must be empty for the other types |
+| `amount` | decimal, strictly positive, at most 4 decimal places | Required for `deposit` and `withdrawal`, must be empty for the other types |
 
 ### Parsing rules
 
@@ -70,6 +71,7 @@ dispute, 1, 1,
 - **Variable column count**: an empty or missing `amount` column is accepted.
 - **Exact amounts**: `amount` is parsed from the text straight into a `Decimal`, never through a float.
 - **Missing amount**: a `deposit` or `withdrawal` without an amount is an error (`tx N: missing amount`).
+- **Invalid amount**: a `deposit` or `withdrawal` amount that is zero, negative, or has more than 4 decimal places is an invalid row (`tx N: amount must be positive, got -2.0`, `tx N: amount has more than 4 decimal places: 1.23456`). Trailing zeros don't count: `1.00000` is accepted.
 - **Unexpected amount**: a `dispute`, `resolve` or `chargeback` with an amount (even `0`) is an invalid row (`tx N: unexpected amount on a dispute`). An empty amount column is fine.
 - **Header checked first**: the header is read before any row. If it can't be read (the path is a directory, the content isn't text) or lacks `type`, `client` or `tx`, the whole input is refused with an `InputError`: one message on stderr, no output, exit code `1`. Column names are matched exactly (lowercase), in any order, and extra columns are allowed. `amount` is not required in the header, because a file holding only disputes, resolves and chargebacks is valid without it. An empty file, a file without a header row and a file using another delimiter are all refused this way.
 - **Invalid row** (unknown type, invalid or out-of-range number, missing column): the row is reported on stderr and skipped, and reading continues.
@@ -94,7 +96,13 @@ enum Transaction {
 }
 ```
 
-The amount is a required `Decimal` on `Deposit` and `Withdrawal`, and absent from the other variants.
+The amount is a required `Amount` on `Deposit` and `Withdrawal`, and absent from the other variants.
+
+### Amount
+
+`Amount` wraps a `Decimal` that is strictly positive and has at most 4 decimal places (`Amount::MAX_DECIMALS`). The only way to build one is `Amount::new`, which returns an `AmountError` (`NotPositive` or `TooManyDecimals`) otherwise. The value is kept as given, so `1.0` still displays as `1.0`.
+
+Amounts are validated once, where input enters the system: the CSV reader turns an `AmountError` into an invalid row. The engine can't receive a bad amount, so it has no amount check of its own. Stored transactions keep a plain `Decimal`, which a database column maps to directly.
 
 ## Stores
 
@@ -162,8 +170,8 @@ An application with a database loads the two rows (locking them), calls `decide`
 
 | Transaction | Conditions | Effect |
 |---|---|---|
-| `deposit` | account not locked, `amount > 0`, new ID | `available += amount`, transaction stored |
-| `withdrawal` | account not locked, `amount > 0`, `available >= amount`, new ID | `available -= amount`, transaction stored |
+| `deposit` | account not locked, new ID | `available += amount`, transaction stored |
+| `withdrawal` | account not locked, `available >= amount`, new ID | `available -= amount`, transaction stored |
 | `dispute` | see below, state `Processed` | `available -= amount`, `held += amount`, state `Disputed` |
 | `resolve` | see below, state `Disputed` | `held -= amount`, `available += amount`, state `Resolved` |
 | `chargeback` | see below, state `Disputed` | `held -= amount`, account locked, state `ChargedBack` |
@@ -201,7 +209,6 @@ Every transaction on a locked account is rejected.
 |---|---|
 | `AccountLocked` | `client N: account is locked` |
 | `DuplicateTransaction` | `tx N: duplicate transaction ID` |
-| `InvalidAmount` | `tx N: amount must be positive, got X` |
 | `InsufficientFunds` | `tx N: insufficient funds for client N` |
 | `UnknownTransaction` | `tx N: unknown transaction` |
 | `ClientMismatch` | `tx N: does not belong to client N` |
@@ -220,7 +227,7 @@ client,available,held,total,locked
 - One row per client, in the client store's iteration order.
 - `write_clients` takes the store's fallible iterator. If reading an account fails, writing stops with `WriteError::Store`. A CSV write failure is `WriteError::Csv`. An account whose total overflows (which the engine never produces) stops writing with `WriteError::TotalOverflow`.
 - The 4 decimals are padded by hand rather than with `format!("{:.4}")`, which panics on very large values in `rust_decimal`.
-- Amounts have exactly 4 decimal places. Since the input has at most 4, formatting never changes a value.
+- Amounts have exactly 4 decimal places. `Amount` guarantees the input has at most 4, so formatting never changes a value.
 - The `csv` writer has its own 8 KB buffer, so there's no extra `BufWriter`. It is flushed explicitly at the end so write errors are reported.
 
 ## Testing
@@ -239,9 +246,11 @@ The engine is tested in three layers. All of them live in `txn-engine` and use s
 - every state is reachable from `Processed`
 - no path disputes a transaction twice, and there is no cycle
 
-**2. Scenarios** (`crates/txn-engine/tests/scenarios.rs`). One test per engine rule: each transaction type's normal effect, every rejection reason (amount, funds, duplicate ID, overflow of `available` or of the total, unknown transaction, wrong client, withdrawal dispute, invalid transition, locked account), and storage failures from either store.
+**`Amount`** (`crates/txn-engine/src/amount.rs`, unit tests): positive amounts with up to 4 decimals are accepted and kept as given; zero, negative amounts and more than 4 decimals are rejected.
 
-**3. Invariants** (`crates/txn-engine/tests/invariants.rs`, with `proptest`). 1000 random sequences of up to 59 transactions, over 3 clients and 12 transaction IDs so they collide and go through disputes. The generator is steered so sequences reach the deep states: 9 rows out of 10 name the client that owns the transaction ID, and deposits are the most frequent type while chargebacks are the rarest. Wrong clients, unknown IDs and invalid amounts still occur, so every rejection stays covered. After **every** step:
+**2. Scenarios** (`crates/txn-engine/tests/scenarios.rs`). One test per engine rule: each transaction type's normal effect, every rejection reason (funds, duplicate ID, overflow of `available` or of the total, unknown transaction, wrong client, withdrawal dispute, invalid transition, locked account), and storage failures from either store.
+
+**3. Invariants** (`crates/txn-engine/tests/invariants.rs`, with `proptest`). 1000 random sequences of up to 59 transactions, over 3 clients and 12 transaction IDs so they collide and go through disputes. The generator is steered so sequences reach the deep states: 9 rows out of 10 name the client that owns the transaction ID, and deposits are the most frequent type while chargebacks are the rarest. Wrong clients and unknown IDs still occur, so every rejection stays covered. Amounts are always valid, since `Amount` can't hold anything else. After **every** step:
 - a rejected transaction left both stores unchanged
 - a successful step wrote exactly the returned `Effects`: the account as given, no other account, and the given change to that transaction
 - a successful step changed exactly one stored transaction: a new one inserted as `Processed`, or an existing one moved by exactly the transition `next` allows
@@ -257,12 +266,28 @@ Layers 1 and 3 complement each other: layer 3 uses `next` as its reference, so i
 
 `txn-memstore` and `txn-csv` have no special logic, so they have basic unit tests only:
 - **`txn-memstore`**: get, save and replace, listing every account, insert and duplicate insert (the original is kept), and `set_state` (only the state changes, `false` for an unknown ID).
-- **`txn-csv` reader**: every transaction type with whitespace, exact amounts (no float round-trip), a missing amount on a deposit or withdrawal, an amount on a dispute, resolve or chargeback, and an invalid row that doesn't stop reading. `read_transactions` takes a `File`, so these tests write their input to temporary files.
+- **`txn-csv` reader**: every transaction type with whitespace, exact amounts (no float round-trip), a missing amount on a deposit or withdrawal, an invalid amount (zero, negative, more than 4 decimals), an amount on a dispute, resolve or chargeback, and an invalid row that doesn't stop reading. `read_transactions` takes a `File`, so these tests write their input to temporary files.
 - **`txn-csv` writer**: header and rows with 4 decimals and the computed total, the header alone when there are no clients, and a store error that stops writing. The writer takes any `Write`, so these tests write to a `Vec<u8>`.
 
 ## Performance
 
-On 1 million deposits (27 MB), in release mode: about 0.18 s and 107 MB of memory. The file is streamed. The memory comes from the transaction store, which keeps every deposit and withdrawal so a later dispute can find it.
+In release mode, on an Apple Silicon laptop:
+
+| Input | Time | Memory |
+|---|---|---|
+| 1 million deposits (27 MB) | 0.2 s | 107 MB |
+| 10 million mixed rows (310 MB): 5.6M deposits, 2.5M withdrawals, 1.4M disputes, 500k resolves, 2k chargebacks, over 65,535 clients, with about 1 million rejected rows | 2.6–3.0 s | 850 MB |
+
+The 10M-row output was checked against an independent reference model of the rules (written in Python, with integer amounts): same accounts, same number of rejections.
+
+- **The file is streamed**, so its size doesn't matter. Memory comes from the transaction store, which keeps every deposit and withdrawal so a later dispute can find it: about 106 bytes per stored transaction.
+- **Error output was the bottleneck.** Before stderr was buffered, the 10M-row run took 10.2 s, of which 6.8 s was system time: one write call per error line.
+
+## Fault handling: out of scope
+
+The program doesn't handle faults: there are no retries, timeouts, backoff or reconnection. Any `StorageError` stops the run with exit code `1`. With in-memory stores this is enough, because they can't fail.
+
+A real implementation, with a database or a network in the loop, would need all of that. Retries, timeouts and connection pools belong in an async layer around the engine (e.g. on `tokio`), which this project deliberately doesn't have. The engine is ready for it: `decide` is pure and synchronous, so an async service loads the rows, calls `decide`, and writes the `Effects` in one database transaction. A failed write can then be retried as a whole, without the engine knowing.
 
 ## Open questions
 
@@ -271,7 +296,6 @@ Edge cases still to discuss:
 - **Atomicity with a real backend**: a deposit or withdrawal writes to both stores (`insert` then `save`), and a dispute action calls `set_state` then `save`. If the second write fails, the first one stays, and the stores disagree. The in-memory stores can't fail, so this only matters for a fallible backend. Such a backend should call `decide` directly and write the `Effects` in one database transaction, rather than go through `Engine`. Concurrent writers also need the loaded rows locked (or versioned) between the read and the write.
 
 - **Negative `available`**: disputing a deposit whose money has already been withdrawn can make `available` negative.
-- **More than 4 decimal places** in the input: accepted, and truncated in the output.
 - **Case**: `DEPOSIT` is rejected.
 - **Extra columns**: silently ignored.
 - **Unclosed quotes**, **I/O error partway through reading**: not checked.

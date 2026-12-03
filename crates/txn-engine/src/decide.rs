@@ -80,11 +80,6 @@ pub enum Rejection {
     DuplicateTransaction {
         tx: TransactionId,
     },
-    /// A deposit or withdrawal amount must be strictly positive.
-    InvalidAmount {
-        tx: TransactionId,
-        amount: Decimal,
-    },
     InsufficientFunds {
         client: ClientId,
         tx: TransactionId,
@@ -124,9 +119,6 @@ impl fmt::Display for Rejection {
             Rejection::DuplicateTransaction { tx } => {
                 write!(f, "tx {tx}: duplicate transaction ID")
             }
-            Rejection::InvalidAmount { tx, amount } => {
-                write!(f, "tx {tx}: amount must be positive, got {amount}")
-            }
             Rejection::InsufficientFunds { client, tx } => {
                 write!(f, "tx {tx}: insufficient funds for client {client}")
             }
@@ -163,7 +155,7 @@ pub fn decide(transaction: &Transaction, view: &View) -> Result<Effects, Rejecti
 
     let (account, change) = match *transaction {
         Transaction::Deposit { amount, .. } => {
-            ensure_positive(tx, amount)?;
+            let amount = amount.value();
             let mut account = account;
             account.available = checked_add(tx, account.available, amount)?;
             ensure_total_fits(tx, &account)?;
@@ -171,7 +163,7 @@ pub fn decide(transaction: &Transaction, view: &View) -> Result<Effects, Rejecti
             (account, insert(StoredKind::Deposit, client, amount))
         }
         Transaction::Withdrawal { amount, .. } => {
-            ensure_positive(tx, amount)?;
+            let amount = amount.value();
             if account.available < amount {
                 return Err(Rejection::InsufficientFunds { client, tx });
             }
@@ -254,14 +246,6 @@ fn insert(kind: StoredKind, client: ClientId, amount: Decimal) -> TransactionCha
         amount,
         state: TransactionState::Processed,
     })
-}
-
-/// Deposit and withdrawal amounts must be strictly positive.
-fn ensure_positive(tx: TransactionId, amount: Decimal) -> Result<(), Rejection> {
-    if amount <= Decimal::ZERO {
-        return Err(Rejection::InvalidAmount { tx, amount });
-    }
-    Ok(())
 }
 
 /// A deposit or withdrawal must use a transaction ID that isn't stored yet.
