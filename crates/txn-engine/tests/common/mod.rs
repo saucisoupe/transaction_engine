@@ -3,7 +3,7 @@
 //! The engine crate can't use `txn-memstore` here (it depends on the
 //! engine), so these are small test stores. Their contents are public so
 //! tests can inspect and snapshot them, and they can be told to fail to
-//! exercise `EngineError::Storage`.
+//! exercise `StorageError`.
 
 #![allow(dead_code)]
 
@@ -15,7 +15,7 @@ use rust_decimal::Decimal;
 use txn_engine::store::{
     Client, ClientStore, StoredTransaction, TransactionState, TransactionStore,
 };
-use txn_engine::{ClientId, Engine, Transaction, TransactionId};
+use txn_engine::{ClientId, Effects, Engine, Outcome, Rejection, Transaction, TransactionId};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TestStoreError;
@@ -108,6 +108,24 @@ pub type TestEngine = Engine<TestClientStore, TestTransactionStore>;
 
 pub fn engine() -> TestEngine {
     Engine::new(TestClientStore::default(), TestTransactionStore::default())
+}
+
+/// Processes `transaction`, which must be applied.
+#[track_caller]
+pub fn apply(engine: &mut TestEngine, transaction: Transaction) -> Effects {
+    match engine.process(transaction) {
+        Ok(Outcome::Applied(effects)) => effects,
+        other => panic!("expected Applied, got {other:?}"),
+    }
+}
+
+/// Processes `transaction`, which must be rejected.
+#[track_caller]
+pub fn reject(engine: &mut TestEngine, transaction: Transaction) -> Rejection {
+    match engine.process(transaction) {
+        Ok(Outcome::Rejected(rejection)) => rejection,
+        other => panic!("expected Rejected, got {other:?}"),
+    }
 }
 
 pub fn dec(s: &str) -> Decimal {

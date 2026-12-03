@@ -12,7 +12,7 @@ use common::*;
 use proptest::prelude::*;
 use rust_decimal::Decimal;
 use txn_engine::store::{DisputeAction, StoredKind, StoredTransaction, TransactionState};
-use txn_engine::{ClientId, EngineError, Transaction, TransactionId};
+use txn_engine::{ClientId, Outcome, StorageError, Transaction, TransactionChange, TransactionId};
 
 const CLIENTS: u16 = 3;
 const TX_IDS: u32 = 12;
@@ -125,7 +125,7 @@ fn check_store_invariants(engine: &TestEngine) -> Result<(), TestCaseError> {
 /// Invariants on a single step, comparing the stores before and after.
 fn check_step(
     transaction: &Transaction,
-    result: &Result<(), EngineError>,
+    result: &Result<Outcome, StorageError>,
     before: &(TestClientStore, TestTransactionStore),
     engine: &TestEngine,
 ) -> Result<(), TestCaseError> {
@@ -133,25 +133,53 @@ fn check_step(
     let txs_before: &HashMap<_, _> = &txs_before.transactions;
     let txs_after = &engine.transactions().transactions;
 
-    match result {
-        Err(EngineError::Storage(err)) => {
+    let effects = match result {
+        Err(err) => {
             return Err(TestCaseError::fail(format!(
                 "unexpected storage error: {err}"
             )));
         }
         // A rejected transaction changes nothing.
-        Err(err) => {
+        Ok(Outcome::Rejected(reason)) => {
             prop_assert_eq!(
                 &engine.clients().clients,
                 &clients_before.clients,
                 "{}",
-                err
+                reason
             );
-            prop_assert_eq!(txs_after, txs_before, "{}", err);
+            prop_assert_eq!(txs_after, txs_before, "{}", reason);
             return Ok(());
         }
-        Ok(()) => {}
+        Ok(Outcome::Applied(effects)) => effects,
+    };
+
+    // The returned effects are exactly what was written: the account is
+    // saved as given, no other account changed, and the transaction
+    // change matches.
+    let clients_after = &engine.clients().clients;
+    prop_assert_eq!(clients_after.get(&effects.client), Some(&effects.account));
+    for (id, account) in clients_after {
+        if *id != effects.client {
+            prop_assert_eq!(
+                clients_before.clients.get(id),
+                Some(account),
+                "client {} changed",
+                id
+            );
+        }
     }
+    let expected = match effects.change {
+        TransactionChange::Insert(stored) => Some(stored),
+        TransactionChange::SetState(state) => txs_before
+            .get(&effects.tx)
+            .map(|old| StoredTransaction { state, ..*old }),
+    };
+    prop_assert_eq!(
+        txs_after.get(&effects.tx).copied(),
+        expected,
+        "tx {}",
+        effects.tx
+    );
 
     // Stored transactions are never removed, and their kind, client and
     // amount never change.

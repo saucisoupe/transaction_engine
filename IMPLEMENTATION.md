@@ -21,7 +21,9 @@ A Cargo workspace with three library crates and the binary:
 Cargo.toml              # workspace + binary package
 crates/
   txn-engine/           # deps: rust_decimal
-    src/lib.rs          # ids, Transaction, Engine, EngineError
+    src/lib.rs          # ids, Transaction, Engine, Outcome, StorageError
+    src/decide.rs       # the rules as a pure function: needs, decide,
+                        # View, Effects, Rejection
     src/store.rs        # storage contract: store traits, Client,
                         # StoredTransaction, state machine
   txn-memstore/         # deps: txn-engine, rustc-hash
@@ -135,11 +137,26 @@ Every operation returns a `Result`, because a real backend (e.g. a database) can
 
 ## Engine
 
-`Engine<C: ClientStore, T: TransactionStore>` works with any implementation of the two traits.
+### Pure core: `decide`
 
-`process(transaction) -> Result<(), EngineError>` applies one transaction. Every check runs before anything is written: **a rejected transaction changes nothing**. `main` writes the error to stderr and moves on to the next one.
+The rules are a pure function in `crates/txn-engine/src/decide.rs`. Processing a transaction takes three steps, and only the caller does I/O:
 
-The exception is `EngineError::Storage`, returned when a store operation fails. That is a problem with the backend, not the transaction, so `main` stops with exit code `1` instead of skipping the row.
+1. **`needs(&transaction) -> Needs`** names what to load: the client's account and one stored transaction. For a deposit or withdrawal, that's its own ID, to detect a duplicate. For a dispute, resolve or chargeback, it's the deposit being referred to.
+2. **`decide(&transaction, &view) -> Result<Effects, Rejection>`** checks the rules against the loaded `View` (`client` and `transaction`, each `None` if not found). It does no I/O, and the same input always gives the same result.
+3. **The caller writes the `Effects`**: the account after the transaction, and one `TransactionChange` on one transaction ID. That's either `Insert` for a deposit or withdrawal, or `SetState` for a dispute action.
+
+An application with a database loads the two rows (locking them), calls `decide`, and writes the effects in one database transaction. That makes processing atomic, and the engine stays synchronous and free of storage code.
+
+### `Engine`: a caller for the store traits
+
+`Engine<C: ClientStore, T: TransactionStore>` runs those three steps against any implementation of the two traits.
+
+`process(transaction) -> Result<Outcome, StorageError>`:
+- **`Ok(Outcome::Applied(effects))`**: the transaction was applied, and `effects` is exactly what was written.
+- **`Ok(Outcome::Rejected(rejection))`**: the transaction was refused, and **nothing was written**. This is a normal outcome, not an error: `main` writes it to stderr and moves on to the next row.
+- **`Err(StorageError)`**: a store operation failed. That is a problem with the backend, not the transaction, so `main` stops with exit code `1`.
+
+`Engine` writes the transaction change, then the account, as two separate store calls. That's atomic with the in-memory stores, which can't fail, but not with a fallible backend (see the open questions). If a write contradicts what was read, for example an `insert` finding the ID already taken, `Engine` returns a `StorageError`, since only another writer sharing the store could cause it.
 
 ### Rules
 
@@ -172,13 +189,13 @@ The transitions are defined in one place, `TransactionState::next(action) -> Opt
 
 ### Arithmetic
 
-All balance arithmetic uses checked operations (`checked_add` / `checked_sub`), because `Decimal`'s `+` and `-` panic on overflow, which would crash the whole run on one bad row. A transaction whose new `available`, `held` or total would overflow is rejected with `EngineError::Overflow`, like any other rejected transaction. New balances are computed before anything is written, so an overflow leaves the stores unchanged.
+All balance arithmetic uses checked operations (`checked_add` / `checked_sub`), because `Decimal`'s `+` and `-` panic on overflow, which would crash the whole run on one bad row. A transaction whose new `available`, `held` or total would overflow is rejected with `Rejection::Overflow`, like any other rejected transaction. New balances are computed before anything is written, so an overflow leaves the stores unchanged.
 
 ### Locked account
 
 Every transaction on a locked account is rejected.
 
-### Errors (`EngineError`)
+### Rejections (`Rejection`)
 
 | Variant | Message |
 |---|---|
@@ -191,7 +208,6 @@ Every transaction on a locked account is rejected.
 | `NotDisputable` | `tx N: only deposits can be disputed` |
 | `InvalidTransition` | `tx N: cannot <action> a transaction in state X` |
 | `Overflow` | `tx N: balance would overflow` |
-| `Storage` | `storage error: <backend error>` (fatal, see above) |
 
 ## Output
 
@@ -215,7 +231,7 @@ cargo test --workspace
 
 ### Engine
 
-The engine is tested in three layers. All of them live in `txn-engine` and use small test stores (`crates/txn-engine/tests/common/mod.rs`) instead of `txn-memstore`, because `txn-memstore` depends on the engine. The test stores expose their contents so tests can inspect and snapshot them, and can be set to fail on every operation to exercise `EngineError::Storage`.
+The engine is tested in three layers. All of them live in `txn-engine` and use small test stores (`crates/txn-engine/tests/common/mod.rs`) instead of `txn-memstore`, because `txn-memstore` depends on the engine. The test stores expose their contents so tests can inspect and snapshot them, and can be set to fail on every operation to exercise `StorageError`. The helpers `apply` and `reject` process a transaction and assert it was applied or rejected.
 
 **1. Transition table** (`crates/txn-engine/src/store.rs`, unit tests). Checks `TransactionState::next` against a hand-written table of all 12 `(state, action)` pairs, and checks structural properties of the state machine:
 - final states have no outgoing transition
@@ -227,6 +243,7 @@ The engine is tested in three layers. All of them live in `txn-engine` and use s
 
 **3. Invariants** (`crates/txn-engine/tests/invariants.rs`, with `proptest`). 1000 random sequences of up to 59 transactions, over 3 clients and 12 transaction IDs so they collide and go through disputes. The generator is steered so sequences reach the deep states: 9 rows out of 10 name the client that owns the transaction ID, and deposits are the most frequent type while chargebacks are the rarest. Wrong clients, unknown IDs and invalid amounts still occur, so every rejection stays covered. After **every** step:
 - a rejected transaction left both stores unchanged
+- a successful step wrote exactly the returned `Effects`: the account as given, no other account, and the given change to that transaction
 - a successful step changed exactly one stored transaction: a new one inserted as `Processed`, or an existing one moved by exactly the transition `next` allows
 - stored transactions are never removed, and their kind, client and amount never change
 - each account's `held` equals the sum of its disputed deposits, and is never negative
@@ -251,7 +268,7 @@ On 1 million deposits (27 MB), in release mode: about 0.18 s and 107 MB of memor
 
 Edge cases still to discuss:
 
-- **Atomicity with a real backend**: a deposit or withdrawal writes to both stores (`insert` then `save`), and a dispute action calls `set_state` then `save`. If the second write fails, the first one stays, and the stores disagree. The in-memory stores can't fail, so this only matters for a fallible backend, which would need a transaction or unit of work spanning both writes.
+- **Atomicity with a real backend**: a deposit or withdrawal writes to both stores (`insert` then `save`), and a dispute action calls `set_state` then `save`. If the second write fails, the first one stays, and the stores disagree. The in-memory stores can't fail, so this only matters for a fallible backend. Such a backend should call `decide` directly and write the `Effects` in one database transaction, rather than go through `Engine`. Concurrent writers also need the loaded rows locked (or versioned) between the read and the write.
 
 - **Negative `available`**: disputing a deposit whose money has already been withdrawn can make `available` negative.
 - **More than 4 decimal places** in the input: accepted, and truncated in the output.

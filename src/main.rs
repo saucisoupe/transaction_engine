@@ -5,7 +5,7 @@ use std::process::ExitCode;
 
 use txn_csv::{read_transactions, write_clients};
 use txn_engine::store::ClientStore;
-use txn_engine::{Engine, EngineError};
+use txn_engine::{Engine, Outcome};
 use txn_memstore::{InMemoryClientStore, InMemoryTransactionStore};
 
 fn main() -> ExitCode {
@@ -41,14 +41,14 @@ fn main() -> ExitCode {
         match record {
             Ok(transaction) => {
                 match engine.process(transaction) {
-                    Ok(()) => {}
+                    Ok(Outcome::Applied(_)) => {}
+                    Ok(Outcome::Rejected(reason)) => eprintln!("ignoring transaction: {reason}"),
                     // The store itself failed: its state is no longer
                     // trustworthy, so stop instead of skipping the row.
-                    Err(err @ EngineError::Storage(_)) => {
+                    Err(err) => {
                         eprintln!("error: {err}");
                         return ExitCode::FAILURE;
                     }
-                    Err(err) => eprintln!("ignoring transaction: {err}"),
                 }
             }
             Err(err) => eprintln!("skipping invalid row: {err}"),
