@@ -1,32 +1,56 @@
-# On architecture :
-I split the engine with the logic and how data is provided, exposed and stored, the state machine needs to be easy to audit and test.
+# Technical approach
 
-we could have a database instead of simple in-memory stores, that could complexity the treatment as operations can fail and impact data consistency, we would need a transaction to do operations on transactions and clients in the same move.
+## Architecture
 
-data could be streamed from a socket instead of hard disk per example, csv is doing buffered reading, we don't need to read the full file at once.
+I separated the engine's logic from how data is provided, exposed and stored, because the state machine needs to be easy to audit and test.
 
-this approach is adapted for local processing but the engine could be moved into easily into a stateless component that could process the transactions in different contexts, separating data, computation and side effects makes it easier to reason in more complicated cases.
+The rules are a pure function, `decide`: it takes a transaction and the current state (the client's account and the referenced transaction), and returns the changes to write, or a rejection. It does no I/O, so the engine is effectively stateless and can be moved into different contexts: a CLI, a service, a queue consumer. Separating data, computation and side effects makes it easier to reason about more complicated cases.
 
-the approach is monothread, we could mmap the entire file and have multiple threads working on different areas, but the ordering is important for the same client, the parallel treatment that we could have would be sharded by client, it's not worth the overhead I think.
+We could use a database instead of the in-memory stores. Database operations can fail, and a deposit writes both a transaction and an account, so both writes must happen together. Because `decide` returns the changes instead of writing them, a database caller can load the rows, call `decide`, and write the result in a single database transaction.
 
-# Libraries choice
-- csv and serde are the default rust ecosystem choices to process csv, we don't need a custom approach for this type of data.
-- rustdecimal allows to manipulate fractional values without the inconvenient of floats (slower but here computation is not the bottleneck at all)
-- rustc-hash allows to have better performance for these keys and is deterministic (better for testing), the safety provided by the siphash is not revelant here.
+The input is streamed: the `csv` reader is buffered, so the file is never read in full. Data could also come from a socket instead of a file; `read_transactions` would only need to take any `Read` instead of a `File`.
 
-# limits
+Processing is single-threaded. We could mmap the file and have several threads work on different parts, but transactions of the same client must be processed in order, so parallel processing would have to be sharded by client. That works well with these rules: a dispute must name the client that owns the transaction, so every row touching a transaction goes to the same shard. The only cross-shard check is duplicate transaction IDs, since IDs are unique across all clients. On 10 million rows the run takes about 3 seconds, so I don't think the overhead is worth it.
 
-- the memory usage grows because of the in-mem store, hashmaps are not compact, for clients with 2^16 different ids it's ok, but for transactions with 2^32, it is not, it would eat hundreds of GB
-we would need to deport storage from ram to disk (homemade tool )
- 
-# in the case of TCP
-If we were receiving the data by the network, we would probably have multiple instances running in parallel and database(s) to keep the state, the transactions processed could be sharded by user, the logic could be moved into a program running asynchronous operations, as most of the work would actually be I/O. 
-Many approaches can be used to process the transactions, the most important is that the logic is adaptable to different environments.
+## Libraries
 
-# testing
+- **`csv` and `serde`** are the standard choices in the Rust ecosystem for CSV; this data doesn't need a custom parser.
+- **`rust_decimal`** handles fractional amounts exactly, without the rounding problems of floats. It's slower than floats, but computation is not the bottleneck at all.
+- **`rustc-hash`** is faster for these small integer keys, and its iteration order is the same from one run to the next, so the output is reproducible. The protection SipHash gives against malicious keys isn't relevant for a local input file.
 
-A lot of bad states are impossible by construction because of the rust type system.
+## Limits
 
-state machines are the easiest abstractions to reason on, that's why I chose it, if the situation was more complicated we could use formal verification to validate our approach (such as turning rust code into lean and perform checks).
+### Memory
 
-the csv and memstore aspects don't require extensive testing, it would be testing libraries.
+Memory grows with the number of stored transactions: about 106 bytes per deposit or withdrawal with the in-memory `HashMap`s (850 MB for 8 million). Clients are fine, since there are at most 2¹⁶ of them, but transaction IDs go up to 2³², which would take around 450 GB.
+
+### We can't free memory by evicting transactions
+
+Nothing in the rules lets us drop a stored transaction:
+
+- **A dispute can target any past deposit, with no time limit.** If a deposit were evicted, a later dispute on it would fail as "unknown transaction", and the final balances would change. Eviction would change the results, not just the performance.
+- **Every ID must stay reserved.** Transaction IDs are unique across all clients, so even a withdrawal, which can't be disputed, must be remembered so that a later deposit reusing its ID is rejected.
+- **Final transactions still matter.** A resolved or charged-back deposit can't be disputed again, and rejecting that needs its state.
+
+So we can't drop records, but we can store less per record:
+
+1. **Keep only the ID for most transactions.** Withdrawals and finished deposits (`Resolved`, `ChargedBack`) only need "this ID is used, and it's final". A bitmap over all 2³² IDs takes a fixed 512 MB, or much less with a compressed bitmap (Roaring) when IDs are clustered. Only deposits that are still `Processed` or `Disputed` need the full record: client, amount and state, about 24 bytes.
+2. **Use a more compact layout.** A sorted or ID-indexed layout gets close to those 24 bytes, instead of about 106 with a `HashMap`.
+3. **Move cold data to disk.** An embedded key-value store (RocksDB, SQLite) behind the `TransactionStore` trait, with recent transactions cached in memory. The engine doesn't change.
+4. **Real eviction needs a business rule**, not an engineering trick. Card networks, for example, only accept disputes within a fixed window (around 120 days). With such a rule and a timestamp on each row, which our input doesn't have, deposits older than the window could be dropped, keeping only their ID. That is a product decision.
+
+## Receiving transactions over the network
+
+If the data came over the network, we would probably run several instances in parallel, with one or more databases to keep the state, and shard the transactions by client. The code around the engine would become asynchronous, since most of the work would be I/O. Retries, timeouts and connection handling would live in that async layer, around `decide`, which stays synchronous.
+
+Many approaches are possible; what matters most is that the logic can be adapted to different environments.
+
+## Testing
+
+A lot of bad states are impossible by construction thanks to Rust's type system: client and transaction IDs can't be mixed up, an `Amount` is always positive with at most 4 decimals, and a dispute can't carry an amount.
+
+State machines are the easiest abstractions to reason about, which is why I chose one for disputes. Its transitions are defined in one place and tested against a hand-written table. On top of that, property-based tests (`proptest`) run thousands of random transaction sequences and check invariants after every step: money is conserved, `held` equals the sum of disputed deposits, and a rejected transaction changes nothing. A 10-million-row run was also checked against an independent reference model.
+
+If the situation were more complicated, we could use formal verification. For example, Kani, a model checker for Rust, could prove the state machine and the balance arithmetic for all inputs within given bounds. Translating the Rust code into Lean (with Aeneas) would allow full proofs.
+
+The in-memory stores have no logic of their own, so they only need basic tests: deeper tests would mostly be testing the standard library. The CSV crate has a few rules of its own: amount validation and no amount on dispute rows are tested, but the header check isn't yet.
