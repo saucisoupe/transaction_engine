@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 43ca33c6d1d13ae349f3c845d90a01d70dad2d10b69e2f4a779f7a575e1dec3a # shrinks to transactions = [Deposit { client: ClientId(2), tx: TransactionId(10), amount: 0.0001 }, Dispute { client: ClientId(2), tx: TransactionId(10) }, Resolve { client: ClientId(2), tx: TransactionId(10) }]
+cc c16dd04e81643ecb3e32ebfa237e6fa11aadec404286c56cd7cfbb8c57f96efb # shrinks to transactions = [Deposit { client: ClientId(1), tx: TransactionId(10), amount: 0.0001 }, Dispute { client: ClientId(1), tx: TransactionId(10) }, Chargeback { client: ClientId(1), tx: TransactionId(10) }]

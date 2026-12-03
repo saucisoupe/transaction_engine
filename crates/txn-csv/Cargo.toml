@@ -1,0 +1,11 @@
+[package]
+name = "txn-csv"
+description = "CSV reader (transactions) and writer (client accounts) for the engine"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+txn-engine.workspace = true
+csv.workspace = true
+serde.workspace = true
+rust_decimal = { workspace = true, features = ["serde-with-str"] }

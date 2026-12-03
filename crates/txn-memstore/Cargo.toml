@@ -1,0 +1,12 @@
+[package]
+name = "txn-memstore"
+description = "In-memory implementations of the txn-engine store traits"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+txn-engine.workspace = true
+rustc-hash.workspace = true
+
+[dev-dependencies]
+rust_decimal.workspace = true

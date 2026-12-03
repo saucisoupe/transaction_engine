@@ -1,0 +1,11 @@
+[package]
+name = "txn-engine"
+description = "Transaction engine: domain types, store traits (storage contract) and processing rules"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+rust_decimal.workspace = true
+
+[dev-dependencies]
+proptest = "1.12.0"
